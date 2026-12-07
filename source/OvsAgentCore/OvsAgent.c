@@ -25,6 +25,8 @@
 #include "OvsAgentCore/OvsAgentLog.h"
 #include "OvsAgentCore/OvsAgent.h"
 #include "OvsAgentSsp/cosa_api.h"
+#include <fcntl.h>
+#include <unistd.h>
 #include <sys/stat.h>
 
 static void gwconf_mon_cb(OVS_STATUS status, Rdkb_Table_Config * table_config)
