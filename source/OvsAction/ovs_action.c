@@ -20,6 +20,10 @@
 #include <string.h>
 #include <stdlib.h>
 #include <unistd.h>
+#include <errno.h>
+#include <limits.h>
+#include <arpa/inet.h>
+#include <sys/wait.h>
 #include "common/OvsAgentLog.h"
 #include "OvsAction/ovs_action.h"
 #include "OvsAction/syscfg.h"
@@ -38,6 +42,7 @@
 #define BUFF_SIZE 4
 #define TMP_STRING_SIZE 60
 #define CMD_BUFF_SIZE 4096
+#define PSMCLI_SUCCESS_STATUS 100
 
 typedef struct ovs_action_config
 {
@@ -1260,6 +1265,96 @@ static OVS_STATUS ovs_setup_port_flows(Gateway_Config * req)
     return status;
 }
 
+/* TCXB8-4282: read a PSM record through psmcli */
+static int ovs_psmGet(const char *record, char *out, size_t len)
+{
+    FILE *fp;
+    int code;
+    int st;
+
+    if (!record || !out || len == 0)
+    {
+        return -1;
+    }
+
+    out[0] = '\0';
+    fp = v_secure_popen("r", "psmcli get %s", record);
+    if (!fp)
+    {
+        return -1;
+    }
+
+    if (fgets(out, len, fp))
+    {
+        out[strcspn(out, "\r\n")] = '\0';
+    }
+
+    st = v_secure_pclose(fp);
+    code = WIFEXITED(st) ? WEXITSTATUS(st) : st;
+    if (code != PSMCLI_SUCCESS_STATUS)
+    {
+        return -1;
+    }
+
+    return 0;
+}
+
+static int ovs_getMeshBhaulIpMask(char *ip, size_t ip_len, char *mask, size_t mask_len)
+{
+    char idx[16] = {0};
+    char rec[128];
+    char *end = NULL;
+    long index;
+    struct in_addr addr;
+
+    if (!ip || ip_len == 0 || !mask || mask_len == 0)
+    {
+        return -1;
+    }
+
+    ip[0] = '\0';
+    mask[0] = '\0';
+
+    if (ovs_psmGet("dmsb.MultiLAN.MeshBhaul_l3net", idx, sizeof(idx)) != 0)
+    {
+        return -1;
+    }
+
+    errno = 0;
+    index = strtol(idx, &end, 10);
+    if (errno == ERANGE || end == idx || *end != '\0' || index <= 0 ||
+        index > INT_MAX)
+    {
+        return -1;
+    }
+
+    snprintf(rec, sizeof(rec), "dmsb.l3net.%ld.V4Addr", index);
+    if (ovs_psmGet(rec, ip, ip_len) != 0)
+    {
+        return -1;
+    }
+    if (inet_pton(AF_INET, ip, &addr) != 1)
+    {
+        return -1;
+    }
+
+    snprintf(rec, sizeof(rec), "dmsb.l3net.%ld.V4SubnetMask", index);
+    if (ovs_psmGet(rec, mask, mask_len) != 0)
+    {
+        return -1;
+    }
+    if (mask[0] == '\0')
+    {
+        snprintf(mask, mask_len, "255.255.255.0");
+    }
+    else if (inet_pton(AF_INET, mask, &addr) != 1)
+    {
+        return -1;
+    }
+
+    return 0;
+}
+
 static OVS_STATUS ovs_createBridge(Gateway_Config * req)
 {
     OVS_STATUS status = OVS_SUCCESS_STATUS;
@@ -1279,13 +1374,41 @@ static OVS_STATUS ovs_createBridge(Gateway_Config * req)
         return OVS_SUCCESS_STATUS;
     }
 
-    OvsActionInfo("%s Cmd: ovs-vsctl add-br %s\n", __func__,req->if_name);
-    v_secure_system("ovs-vsctl add-br %s", req->if_name);
+    OvsActionInfo("%s Cmd: ovs-vsctl add-br %s\n", __func__, req->if_name);
+    if (v_secure_system("ovs-vsctl --may-exist add-br %s", req->if_name) != 0)
+    {
+        OvsActionError("%s: add-br failed for %s\n", __func__, req->if_name);
+        return OVS_FAILED_STATUS;
+    }
+
+    /* TCXB8-4282: br403 row arrives without IP, read it from PSM */
+    if ((strcmp(req->if_name, "br403") == 0) && (strlen(req->inet_addr) == 0))
+    {
+        char ip[MAX_IP_ADDR_SIZE] = {0};
+        char mask[MAX_IP_ADDR_SIZE] = {0};
+
+        if (ovs_getMeshBhaulIpMask(ip, sizeof(ip), mask, sizeof(mask)) == 0)
+        {
+            strncpy(req->inet_addr, ip, sizeof(req->inet_addr) -1);
+            req->inet_addr[sizeof(req->inet_addr) - 1] = '\0';
+            strncpy(req->netmask, mask, sizeof(req->netmask) -1);
+            req->netmask[sizeof(req->netmask) - 1] = '\0';
+        }
+        else
+        {
+            OvsActionError("%s: could not read br403 IP from PSM\n", __func__);
+        }
+    }
 
     if (strlen(req->inet_addr))
     {
+        OvsActionInfo("%s: Setting IP %s netmask %s on %s\n", __func__, req->inet_addr, req->netmask, req->if_name);
 #ifdef CORE_NET_LIB
-        interface_set_ip(req->if_name, req->inet_addr);
+        sts = interface_set_ip(req->if_name, req->inet_addr);
+        if (sts != CNL_STATUS_SUCCESS)
+        {
+            OvsActionError("%s: Failed to set IP %s on %s\n", __func__, req->inet_addr, req->if_name);
+        }
         Set_Broadcast_address(req->if_name, req->netmask, req->inet_addr);
         sts = interface_set_netmask(req->if_name, req->netmask);
         if (sts == CNL_STATUS_SUCCESS) {
